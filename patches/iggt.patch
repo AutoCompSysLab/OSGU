@@ -1,0 +1,604 @@
+diff --git a/iggt/heads/adaptor.py b/iggt/heads/adaptor.py
+index 02e556d..37cb093 100644
+--- a/iggt/heads/adaptor.py
++++ b/iggt/heads/adaptor.py
+@@ -3,7 +3,17 @@ from torch import nn, Tensor
+ from torch.nn import functional as F
+ from typing import List, Tuple
+ from .utils import create_uv_grid, position_grid_to_embed
+-from detectron2.layers import ShapeSpec
++try:
++    from detectron2.layers import ShapeSpec
++except ImportError:
++    from dataclasses import dataclass, field
++
++    @dataclass
++    class ShapeSpec:
++        channels: int = 0
++        height: int = 0
++        width: int = 0
++        stride: int = 1
+ from sam2.modeling.position_encoding import PositionEmbeddingSine
+ 
+ class Projects(nn.Module):
+diff --git a/iggt/heads/block.py b/iggt/heads/block.py
+index 8a4d997..1e75604 100644
+--- a/iggt/heads/block.py
++++ b/iggt/heads/block.py
+@@ -15,7 +15,8 @@
+ 
+ 
+ import torch
+-import torch.nn as nn 
++import torch.nn as nn
++import torch.nn.functional as F
+ from torch import Tensor
+ 
+ from itertools import repeat
+@@ -36,8 +37,9 @@ except ImportError:
+ 
+ try:
+     from apex.normalization import FusedRMSNorm as RMSNorm
+-except:
+-    from src.model.norm import RMSNorm
++except Exception:
++    # apex is optional: fall back to the built-in RMSNorm (PyTorch >= 2.4).
++    from torch.nn import RMSNorm
+ 
+ from pdb import set_trace as st
+ 
+diff --git a/iggt/heads/dpt_head.py b/iggt/heads/dpt_head.py
+index e4bd43a..b97005b 100644
+--- a/iggt/heads/dpt_head.py
++++ b/iggt/heads/dpt_head.py
+@@ -9,7 +9,7 @@
+ 
+ 
+ import os
+-from typing import List, Dict, Tuple, Union
++from typing import List, Dict, Optional, Tuple, Union
+ 
+ import torch
+ import torch.nn as nn
+@@ -132,7 +132,7 @@ class DPTHead(nn.Module):
+         aggregated_tokens_list: List[torch.Tensor],
+         images: torch.Tensor,
+         patch_start_idx: int,
+-        frames_chunk_size: int = 12,
++        frames_chunk_size: Optional[int] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+         """
+         Forward pass through the DPT head, supports processing by chunking frames.
+@@ -142,7 +142,7 @@ class DPTHead(nn.Module):
+             patch_start_idx (int): Starting index for patch tokens in the token sequence.
+                 Used to separate patch tokens from other tokens (e.g., camera or register tokens).
+             frames_chunk_size (int, optional): Number of frames to process in each chunk.
+-                If None or larger than S, all frames are processed at once. Default: 8.
++                If None or larger than S, all frames are processed at once. Default: None.
+ 
+         Returns:
+             Tensor or Tuple[Tensor, Tensor]:
+@@ -158,23 +158,32 @@ class DPTHead(nn.Module):
+         # Otherwise, process frames in chunks to manage memory usage
+         assert frames_chunk_size > 0
+ 
+-        # Process frames in batches
+-        all_feats = []
++        # old
++        # all_feats = []
++        # all_preds = []
++        # all_conf = []
++
++        # new: keep preds/conf for final return, and collect point_feat tuples per chunk.
+         all_preds = []
+         all_conf = []
++        point_feat_chunks = []
+ 
+         for frames_start_idx in range(0, S, frames_chunk_size):
+             frames_end_idx = min(frames_start_idx + frames_chunk_size, S)
+ 
+             # Process batch of frames
+             if self.use_point_feat:
+-                # chunk_preds, chunk_conf, chunk_output = self._forward_impl(
++                # old
++                # chunk_preds, chunk_conf, chunk_output = self._forward_impl(...)
++                # all_feats.append(chunk_output)
++
++                # new
+                 chunk_preds, chunk_conf, chunk_output = self._forward_impl(
+                     aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx, 
+                 )
+-                # all_preds.append(chunk_preds)
+-                # all_conf.append(chunk_conf)
+-                all_feats.append(chunk_output)
++                all_preds.append(chunk_preds)
++                all_conf.append(chunk_conf)
++                point_feat_chunks.append(chunk_output)
+             else:
+                 chunk_preds, chunk_conf = self._forward_impl(
+                     aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx
+@@ -184,8 +193,23 @@ class DPTHead(nn.Module):
+ 
+         # Concatenate results along the sequence dimension
+         if self.use_point_feat:
+-            # return torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1), torch.cat(all_feats, dim=1)
+-            return torch.cat(all_feats, dim=1)
++            # old
++            # return torch.cat(all_feats, dim=1)
++
++            # new: merge each point feature level across chunks, then return
++            # (preds, conf, point_feat_tuple) to match non-chunk _forward_impl contract.
++            merged_point_feats = []
++            # chunk_output is a 3-level tuple: (out2, out3, out4), each shaped [B*chunk, C, H, W]
++            for level_idx in range(len(point_feat_chunks[0])):
++                per_level = []
++                for chunk_idx, chunk_feats in enumerate(point_feat_chunks):
++                    cur_chunk = all_preds[chunk_idx].shape[1]
++                    feat = chunk_feats[level_idx].view(B, cur_chunk, *chunk_feats[level_idx].shape[1:])
++                    per_level.append(feat)
++                level_feat = torch.cat(per_level, dim=1).reshape(B * S, *per_level[0].shape[2:])
++                merged_point_feats.append(level_feat)
++
++            return torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1), tuple(merged_point_feats)
+         else:
+             return torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1)
+ 
+diff --git a/iggt/heads/part_head.py b/iggt/heads/part_head.py
+index cf5add8..f65c200 100644
+--- a/iggt/heads/part_head.py
++++ b/iggt/heads/part_head.py
+@@ -1,5 +1,5 @@
+ import os
+-from typing import List, Dict, Tuple, Union
++from typing import List, Dict, Optional, Tuple, Union
+ 
+ import torch
+ import torch.nn as nn
+@@ -104,9 +104,9 @@ class PartHead(DPTHead):
+         aggregated_tokens_list: List[torch.Tensor],
+         images: torch.Tensor,
+         patch_start_idx: int,
+-        frames_chunk_size: int = 12,
++        frames_chunk_size: Optional[int] = None,
+         point_feature: List[torch.Tensor] = None,
+-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
++    ) -> torch.Tensor:
+         """
+         Forward pass through the DPT head, supports processing by chunking frames.
+         Args:
+@@ -115,12 +115,11 @@ class PartHead(DPTHead):
+             patch_start_idx (int): Starting index for patch tokens in the token sequence.
+                 Used to separate patch tokens from other tokens (e.g., camera or register tokens).
+             frames_chunk_size (int, optional): Number of frames to process in each chunk.
+-                If None or larger than S, all frames are processed at once. Default: 8.
++                If None or larger than S, all frames are processed at once. Default: None.
+ 
+         Returns:
+-            Tensor or Tuple[Tensor, Tensor]:
+-                - If feature_only=True: Feature maps with shape [B, S, C, H, W]
+-                - Otherwise: Tuple of (predictions, confidence) both with shape [B, S, 1, H, W]
++            Tensor:
++                Dense instance feature field with shape [B, S, C, H, W].
+         """
+         B, S, _, H, W = images.shape
+ 
+@@ -133,17 +132,46 @@ class PartHead(DPTHead):
+ 
+         # Process frames in batches
+         all_preds = []
+-        all_conf = []
+ 
+         for frames_start_idx in range(0, S, frames_chunk_size):
+             frames_end_idx = min(frames_start_idx + frames_chunk_size, S)
+-            chunk_preds, chunk_conf = self._forward_impl(
+-                aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx,
+-                point_feat=point_feature
++
++            # aggregated_tokens_list / point_feature are flattened as [B*S, ...]
++            # in this branch, slice by frame range and then flatten back to [B*chunk, ...]
++            chunk_feats = self._slice_flattened_feature_list(
++                aggregated_tokens_list, B, S, frames_start_idx, frames_end_idx
++            )
++            chunk_point_feat = None
++            if point_feature is not None:
++                chunk_point_feat = self._slice_flattened_feature_list(
++                    list(point_feature), B, S, frames_start_idx, frames_end_idx
++                )
++
++            chunk_preds = self._forward_impl(
++                chunk_feats,
++                images[:, frames_start_idx:frames_end_idx].contiguous(),
++                patch_start_idx,
++                point_feat=chunk_point_feat,
+             )
+             all_preds.append(chunk_preds)
+-            all_conf.append(chunk_conf)
+-        return torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1)
++        return torch.cat(all_preds, dim=1)
++
++    def _slice_flattened_feature_list(
++        self,
++        feats: List[torch.Tensor],
++        B: int,
++        S: int,
++        start: int,
++        end: int,
++    ) -> List[torch.Tensor]:
++        """Slice [B*S, C, H, W] features by frame range and flatten back to [B*chunk, C, H, W]."""
++        chunk = end - start
++        sliced = []
++        for feat in feats:
++            feat_5d = feat.view(B, S, *feat.shape[1:])
++            sliced_feat = feat_5d[:, start:end].reshape(B * chunk, *feat.shape[1:])
++            sliced.append(sliced_feat)
++        return sliced
+ 
+     def scratch_forward(self, features: List[torch.Tensor], point_feat: List[torch.Tensor] = None) -> torch.Tensor:
+         """
+@@ -433,4 +461,3 @@ def custom_interpolate(
+         return x.contiguous()
+     else:
+         return nn.functional.interpolate(x, size=size, mode=mode, align_corners=align_corners)
+-
+diff --git a/iggt/heads/window_sa.py b/iggt/heads/window_sa.py
+index 1b889a3..397c3df 100644
+--- a/iggt/heads/window_sa.py
++++ b/iggt/heads/window_sa.py
+@@ -1,7 +1,11 @@
+ import math
+ import torch
+ import torch.nn as nn
+-from basicsr.archs.arch_util import to_2tuple, trunc_normal_
++try:
++    from basicsr.archs.arch_util import to_2tuple, trunc_normal_
++except Exception:
++    # basicsr is optional: timm provides equivalent helpers.
++    from timm.layers import to_2tuple, trunc_normal_
+ from einops import rearrange
+ from iggt.heads.block import MemEffAttention
+ 
+diff --git a/iggt/models/aggregator.py b/iggt/models/aggregator.py
+index 7940ca3..23a8634 100644
+--- a/iggt/models/aggregator.py
++++ b/iggt/models/aggregator.py
+@@ -322,7 +322,7 @@ class Aggregator(nn.Module):
+             blk = self.global_blocks[global_idx]
+             if self.use_checkpoint and self.training:
+                 tokens = checkpoint(
+-                    lambda inp, p: blk(inp, pos=p, ),        
++                    lambda inp, p: blk(inp, pos=p, ),
+                     tokens,
+                     pos,
+                     use_reentrant=False
+@@ -335,6 +335,217 @@ class Aggregator(nn.Module):
+ 
+         return tokens, global_idx, intermediates
+ 
++    # ─────────────────────────────────────────────────────────────────────
++    # KV-cache 식 anchor prefix 추론 (cross-chunk feature 정렬용)
++    # ─────────────────────────────────────────────────────────────────────
++    # 동기:
++    #   기본 forward 는 매 chunk 추론 시 batch context 가 다르므로 동일 frame 의
++    #   feature 가 chunk 간에 drift (Procrustes 로도 완전 보정 불가).
++    #   해결: anchor frame 만 1 회 추론하여 각 global block 입력 시점의 anchor
++    #   token 을 캐시 → chunk 추론 시 해당 cache 를 prefix 로 결합. anchor
++    #   token 의 hidden state 가 chunk 간 deterministic → drift 본질적 제거.
++    # ─────────────────────────────────────────────────────────────────────
++
++    def _build_pos_for_S(self, B: int, S: int, H: int, W: int, device, ref_pos):
++        """현재 chunk (또는 anchor) 의 sequence length S 에 맞는 position 텐서 생성."""
++        if self.rope is None:
++            return None
++        pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=device)
++        if self.patch_start_idx > 0:
++            pos = pos + 1
++            pos_special = torch.zeros(B * S, self.patch_start_idx, 2, device=device, dtype=pos.dtype)
++            pos = torch.cat([pos_special, pos], dim=1)
++        # 호환 dtype
++        if ref_pos is not None:
++            pos = pos.to(ref_pos.dtype)
++        return pos  # (B*S, P, 2)
++
++    def forward_anchor_only(self, images: torch.Tensor):
++        """
++        Anchor-only inference + 각 global block 입력 시점의 anchor token 캐시.
++
++        Returns
++        -------
++        output_list, patch_start_idx, anchor_cache
++            output_list      : 기본 forward 와 동일 — anchor frame 의 per-block intermediates
++            patch_start_idx  : 동일
++            anchor_cache     : list[len = depth] of (B, K_anchor, P, C) tensors —
++                               각 global block 진입 직전의 anchor token 상태 (detached)
++        """
++        B, S, C_in, H, W = images.shape
++        if C_in != 3:
++            raise ValueError(f"Expected 3 input channels, got {C_in}")
++
++        # Patch embed (forward 와 동일)
++        images_n = (images - self._resnet_mean) / self._resnet_std
++        images_flat = images_n.view(B * S, C_in, H, W)
++        patch_tokens = self.patch_embed(images_flat)
++        if isinstance(patch_tokens, dict):
++            patch_tokens = patch_tokens["x_norm_patchtokens"]
++
++        camera_token = slice_expand_and_flatten(self.camera_token, B, S)
++        register_token = slice_expand_and_flatten(self.register_token, B, S)
++        tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
++
++        pos = None
++        if self.rope is not None:
++            pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
++        if self.patch_start_idx > 0 and pos is not None:
++            pos = pos + 1
++            pos_special = torch.zeros(B * S, self.patch_start_idx, 2, device=images.device, dtype=pos.dtype)
++            pos = torch.cat([pos_special, pos], dim=1)
++
++        _, P, C = tokens.shape
++
++        frame_idx = 0
++        global_idx = 0
++        output_list = []
++        anchor_cache = []   # one entry per global block run
++
++        for _ in range(self.aa_block_num):
++            for attn_type in self.aa_order:
++                if attn_type == "frame":
++                    tokens, frame_idx, frame_intermediates = self._process_frame_attention(
++                        tokens, B, S, P, C, frame_idx, pos=pos,
++                    )
++                elif attn_type == "global":
++                    # ★ Cache anchor token at THIS global block input
++                    # tokens 는 frame attn 출력 (B*S, P, C) 형태
++                    tokens_view = tokens.view(B, S, P, C)
++                    # aa_block_size > 1 일 경우 각 sub-block 진입 시점도 따로 캐시 필요
++                    # → 여기선 aa_block_size 만큼 같은 cache 를 미리 적재 (block 간 update 는
++                    #   _process_global_attention 안에서 일어나므로 sub-block 별 입력은 알 수 없음)
++                    # default aa_block_size=1 이므로 단순.
++                    for _sub in range(self.aa_block_size):
++                        anchor_cache.append(tokens_view.detach().clone())
++                    tokens, global_idx, global_intermediates = self._process_global_attention(
++                        tokens, B, S, P, C, global_idx, pos=pos,
++                    )
++                else:
++                    raise ValueError(f"Unknown attention type: {attn_type}")
++
++            for i in range(len(frame_intermediates)):
++                concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
++                output_list.append(concat_inter)
++
++        del concat_inter, frame_intermediates, global_intermediates
++        return output_list, self.patch_start_idx, anchor_cache
++
++    def forward_with_anchor_prefix(self, images: torch.Tensor, anchor_cache: list):
++        """
++        Chunk 추론 — 각 global block 마다 cached anchor token 을 prefix 로 결합.
++
++        Args
++        ----
++        images        : (B=1, S_chunk, 3, H, W) — chunk 의 NEW frames (anchor 미포함)
++        anchor_cache  : forward_anchor_only() 에서 반환된 list. 각 entry shape
++                        (B, K_anchor, P, C). 길이는 self.depth (block 별 1개).
++
++        Returns
++        -------
++        output_list, patch_start_idx
++            global block 출력에서는 chunk frame 부분만 keep (anchor 출력 폐기).
++        """
++        B, S, C_in, H, W = images.shape
++        if C_in != 3:
++            raise ValueError(f"Expected 3 input channels, got {C_in}")
++
++        if not anchor_cache or len(anchor_cache) == 0:
++            raise ValueError("anchor_cache is empty — run forward_anchor_only first")
++
++        K_anchor = anchor_cache[0].shape[1]
++        cache_C = anchor_cache[0].shape[-1]
++
++        # Patch embed
++        images_n = (images - self._resnet_mean) / self._resnet_std
++        images_flat = images_n.view(B * S, C_in, H, W)
++        patch_tokens = self.patch_embed(images_flat)
++        if isinstance(patch_tokens, dict):
++            patch_tokens = patch_tokens["x_norm_patchtokens"]
++
++        camera_token = slice_expand_and_flatten(self.camera_token, B, S)
++        register_token = slice_expand_and_flatten(self.register_token, B, S)
++        tokens = torch.cat([camera_token, register_token, patch_tokens], dim=1)
++
++        pos = None
++        if self.rope is not None:
++            pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
++        if self.patch_start_idx > 0 and pos is not None:
++            pos = pos + 1
++            pos_special = torch.zeros(B * S, self.patch_start_idx, 2, device=images.device, dtype=pos.dtype)
++            pos = torch.cat([pos_special, pos], dim=1)
++
++        _, P, C = tokens.shape
++        if cache_C != C:
++            raise ValueError(f"anchor_cache C={cache_C} differs from current C={C}")
++
++        # Anchor 용 position (한 번만 만들고 재사용)
++        anchor_pos = self._build_pos_for_S(B, K_anchor, H, W, device=images.device, ref_pos=pos)
++
++        frame_idx = 0
++        global_idx = 0
++        cache_idx = 0
++        output_list = []
++
++        for _ in range(self.aa_block_num):
++            for attn_type in self.aa_order:
++                if attn_type == "frame":
++                    # frame attn 은 per-frame 독립 — chunk frames 만 처리 (anchor 무관)
++                    tokens, frame_idx, frame_intermediates = self._process_frame_attention(
++                        tokens, B, S, P, C, frame_idx, pos=pos,
++                    )
++                elif attn_type == "global":
++                    # ★ Anchor prefix 결합 후 global block 실행
++                    global_intermediates = []
++                    for _sub in range(self.aa_block_size):
++                        anchor_layer = anchor_cache[cache_idx].to(tokens.dtype)   # (B, K_anchor, P, C)
++                        cache_idx += 1
++
++                        # tokens (B*S, P, C) → (B, S, P, C)
++                        tokens_view = tokens.view(B, S, P, C)
++                        # Concat (B, K_anchor + S, P, C)
++                        full = torch.cat([anchor_layer, tokens_view], dim=1)
++                        S_full = K_anchor + S
++                        full_flat = full.view(B, S_full * P, C)
++
++                        # full position
++                        if pos is not None:
++                            full_pos = torch.cat(
++                                [anchor_pos.view(B, K_anchor, P, 2),
++                                 pos.view(B, S, P, 2)],
++                                dim=1,
++                            ).view(B, S_full * P, 2)
++                        else:
++                            full_pos = None
++
++                        blk = self.global_blocks[global_idx]
++                        if self.use_checkpoint and self.training:
++                            full_out = checkpoint(
++                                lambda inp, p: blk(inp, pos=p),
++                                full_flat, full_pos,
++                                use_reentrant=False,
++                            )
++                        else:
++                            full_out = blk(full_flat, pos=full_pos)
++
++                        # Reshape, keep only chunk part (anchor output discarded)
++                        full_out = full_out.view(B, S_full, P, C)
++                        chunk_out = full_out[:, K_anchor:, :, :].contiguous()  # (B, S, P, C)
++                        tokens = chunk_out.view(B * S, P, C)
++
++                        global_intermediates.append(chunk_out)
++                        global_idx += 1
++                else:
++                    raise ValueError(f"Unknown attention type: {attn_type}")
++
++            for i in range(len(frame_intermediates)):
++                concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
++                output_list.append(concat_inter)
++
++        del concat_inter, frame_intermediates, global_intermediates
++        return output_list, self.patch_start_idx
++
++
+ def slice_expand_and_flatten(token_tensor, B, S):
+     """
+     Processes specialized tokens with shape (1, 2, X, C) for multi-frame processing:
+diff --git a/iggt/models/vggt.py b/iggt/models/vggt.py
+index 3b0a412..9dc74d1 100644
+--- a/iggt/models/vggt.py
++++ b/iggt/models/vggt.py
+@@ -212,8 +212,11 @@ class IGGT(nn.Module, PyTorchModelHubMixin):
+             )
+ 
+             # Use the new PartHead if both projector_feat and depth_feat are available
++            # frames_chunk_size: part_head 내부에서 프레임 단위로 나눠서 처리 (window self-attention은 프레임 독립이라 결과 동일)
++            # 200장 이상 입력 시 CUDA 커널 한계 회피용. 원복하려면 frames_chunk_size 줄 삭제.
+             part_feat = self.part_head(
+                 list(output.values()), point_feature=point_feat, images=images, patch_start_idx=patch_start_idx,
++                frames_chunk_size=50,
+             )
+             predictions["part_feat"] = part_feat
+ 
+@@ -227,4 +230,94 @@ class IGGT(nn.Module, PyTorchModelHubMixin):
+ 
+         predictions["images"] = images
+ 
+-        return predictions
+\ No newline at end of file
++        return predictions
++
++    # ─────────────────────────────────────────────────────────────────────
++    # KV-cache 식 anchor prefix 추론 wrapper (cross-chunk feature 정렬용)
++    # ─────────────────────────────────────────────────────────────────────
++    # 사용 흐름:
++    #   anchor_data       = model.precompute_anchor_cache(anchor_imgs)
++    #   chunk_part_feat   = model.infer_chunk_with_anchors(chunk_imgs, anchor_data['anchor_cache'])
++    #   anchor_part_feat  = anchor_data['part_feat']
++    #
++    # → 모든 chunk 의 part_feat 가 anchor-only inference 와 동일한 reference space.
++    # → Procrustes alignment 단계 불필요.
++    # ─────────────────────────────────────────────────────────────────────
++
++    def precompute_anchor_cache(self, anchor_imgs: torch.Tensor):
++        """
++        Anchor frame 만 IGGT 추론 + 각 global block 입력 시점의 anchor token 캐시 + part_feat.
++
++        Args
++        ----
++        anchor_imgs : (K_anchor, 3, H, W) 또는 (1, K_anchor, 3, H, W)
++
++        Returns
++        -------
++        dict with:
++          anchor_cache : list of (1, K_anchor, P, C) tensors (length = aggregator depth)
++          part_feat    : (1, K_anchor, D, H, W) — anchor 의 8-dim instance feature
++        """
++        if len(anchor_imgs.shape) == 4:
++            anchor_imgs = anchor_imgs.unsqueeze(0)
++
++        aggregated_tokens_list, patch_start_idx, anchor_cache = \
++            self.aggregator.forward_anchor_only(anchor_imgs)
++
++        with torch.amp.autocast('cuda', enabled=False):
++            # part_head 는 point_head 의 point_feat 를 필요로 함
++            pts3d, pts3d_conf, point_feat = self.point_head(
++                aggregated_tokens_list, images=anchor_imgs, patch_start_idx=patch_start_idx,
++            )
++            output, pos = self.part_adaptor(
++                aggregated_tokens_list,
++                images=anchor_imgs,
++                patch_start_idx=patch_start_idx,
++            )
++            part_feat = self.part_head(
++                list(output.values()), point_feature=point_feat,
++                images=anchor_imgs, patch_start_idx=patch_start_idx,
++                frames_chunk_size=50,
++            )
++
++        return {
++            "anchor_cache": anchor_cache,
++            "part_feat":    part_feat,
++        }
++
++    def infer_chunk_with_anchors(self, chunk_imgs: torch.Tensor, anchor_cache: list):
++        """
++        Chunk 추론 — 각 global block 마다 cached anchor token 을 prefix.
++        반환 part_feat 은 chunk frame 부분만 (anchor 출력 폐기).
++
++        Args
++        ----
++        chunk_imgs   : (S_chunk, 3, H, W) 또는 (1, S_chunk, 3, H, W) — anchor 미포함
++        anchor_cache : precompute_anchor_cache() 의 'anchor_cache'
++
++        Returns
++        -------
++        part_feat : (1, S_chunk, D, H, W)
++        """
++        if len(chunk_imgs.shape) == 4:
++            chunk_imgs = chunk_imgs.unsqueeze(0)
++
++        aggregated_tokens_list, patch_start_idx = \
++            self.aggregator.forward_with_anchor_prefix(chunk_imgs, anchor_cache)
++
++        with torch.amp.autocast('cuda', enabled=False):
++            pts3d, pts3d_conf, point_feat = self.point_head(
++                aggregated_tokens_list, images=chunk_imgs, patch_start_idx=patch_start_idx,
++            )
++            output, pos = self.part_adaptor(
++                aggregated_tokens_list,
++                images=chunk_imgs,
++                patch_start_idx=patch_start_idx,
++            )
++            part_feat = self.part_head(
++                list(output.values()), point_feature=point_feat,
++                images=chunk_imgs, patch_start_idx=patch_start_idx,
++                frames_chunk_size=50,
++            )
++
++        return part_feat
+\ No newline at end of file

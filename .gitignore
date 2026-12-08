@@ -1,0 +1,33 @@
+# Third-party code fetched by scripts/setup_third_party.sh
+third_party/
+/iggt
+/sam2
+/dataset_preprocess
+
+# Weights, data, outputs
+/checkpoint
+/checkpoints
+data/
+outputs/
+logs/
+*.pth
+*.pt
+*.ckpt
+*.npy
+*.glb
+*.ply
+*.pdf
+
+# Secrets
+.env
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
